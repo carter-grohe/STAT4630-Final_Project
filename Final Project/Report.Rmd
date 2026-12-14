@@ -278,6 +278,7 @@ if(file.exists("submission.csv")){
 write.csv(sel$curve,file.path(out,"weight_curve.csv"),row.names=FALSE)
 writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
 ```
+
 ```{r summaries, include=FALSE}
 fmt <- function(z) formatC(z,digits=0,format="f",big.mark=",")
 money <- function(z) paste0("$",fmt(z))
@@ -318,7 +319,7 @@ December 14, 2026
 
 # Summary
 
-We estimated sale prices for 879 homes in Ames, Iowa. Entry 141 combined a Gamma generalized additive model (GAM) with size-adjusted gradient boosting (GBM). In grouped ten-fold validation, the blend reduced root mean squared error (RMSE) from `r money(full["Starter"])` for the course baseline to `r money(full["V2"])`. Tuning the blend itself saved only `r money(full["Equal"]-full["V2"])` over equal weights.
+We estimated sale prices for 879 homes in Ames, Iowa. Our final model combined a Gamma generalized additive model (GAM) with size-adjusted gradient boosting (GBM). In grouped ten-fold validation, the blend reduced root mean squared error (RMSE) from `r money(full["Starter"])` for the course baseline to `r money(full["V2"])`. Tuning the blend itself saved only `r money(full["Equal"]-full["V2"])` over equal weights.
 
 # Data
 
@@ -350,9 +351,7 @@ The model interacts log usable area with quality and log age. For example, the s
 
 ## Size-adjusted GBM
 
-The tree model starts with a scale adjustment for usable area and garage space. For sale price $Y$ and garage area $G$, its response is
-$$z=\log Y-\log\left(\frac{A+0.40G+500}{2400}\right).$$
-Adding 500 limits the adjustment for small homes. Dividing by 2,400 centers the index near one for a typical house. The trees then learn which combinations of features command a premium or discount at a given size. We used 1,500 depth-four trees, a learning rate of 0.035, a 70% subsample per tree and a minimum of ten observations per terminal node. A depth of four allows interactions while limiting the complexity of each tree. The small learning rate spreads the fit across many trees. We fixed these settings after exploration and did not retune them in the inner folds.
+The tree model starts with a scale adjustment for usable area and garage space. For sale price $Y$ and garage area $G$, its response is $$z=\log Y-\log\left(\frac{A+0.40G+500}{2400}\right).$$ Adding 500 limits the adjustment for small homes. Dividing by 2,400 centers the index near one for a typical house. The trees then learn which combinations of features command a premium or discount at a given size. We used 1,500 depth-four trees, a learning rate of 0.035, a 70% subsample per tree and a minimum of ten observations per terminal node. A depth of four allows interactions while limiting the complexity of each tree. The small learning rate spreads the fit across many trees. We fixed these settings after exploration and did not retune them in the inner folds.
 
 For prediction, we restored the size term, exponentiated and multiplied by the training mean of the exponentiated log residuals (smearing correction). The Gamma GAM already estimates the conditional mean in dollars. We combined both predictions on that scale. Because the scoring rule squares dollar errors, a conditional mean is the natural prediction target.
 
@@ -377,7 +376,7 @@ knitr::kable(data.frame(Method=c("Starter regression","Gamma GAM",
 
 The column for the other 2,049 sales excludes the two large new homes from scoring only. The tuned blend cut RMSE by `r pct(1-full["V2"]/full["Starter"])` relative to the starter. It beat the Gamma GAM alone in `r sum(deltas>0)` of ten folds. Its advantage over the better individual component was `r money(full["Gamma"]-full["V2"])`. The component errors had a correlation of `r sprintf("%.2f",cor(o$Gamma-y,o$GBM-y))`, so much of their error was shared.
 
-Outer fits chose GAM weights between `r min(o$weight)*100`% and `r max(o$weight)*100`%. Repeating the five-fold search on all training sales selected `r round(100*sel$w)`% GAM and `r round(100*(1-sel$w))`% GBM. At 60%, 70% and 80% GAM, the tuning errors were `r paste(money(sel$curve$inner_RMSE[7:9]),collapse=", ")`, respectively. The 70% weight had the lowest RMSE on this grid, but the neighboring weights were within 27 dollars. For entry 141 we applied the rule below to the full training set and refitted the two models on the remaining sales.
+Outer fits chose GAM weights between `r min(o$weight)*100`% and `r max(o$weight)*100`%. Repeating the five-fold search on all training sales selected `r round(100*sel$w)`% GAM and `r round(100*(1-sel$w))`% GBM. At 60%, 70% and 80% GAM, the tuning errors were `r paste(money(sel$curve$inner_RMSE[7:9]),collapse=", ")`, respectively. The 70% weight had the lowest RMSE on this grid, but the neighboring weights were within 27 dollars. For our final model, we applied the rule below to the full training set and refitted the two models on the remaining sales.
 
 \clearpage
 
@@ -417,20 +416,36 @@ The `r audit[5,1]` most expensive sales contributed `r pct(audit[5,4])` of squar
 
 # Dashboard performance
 
-Entry 141 recorded a public RMSE of `r usd2(params$public_score)`, placing the team `r params$public_rank` of `r params$team_count` on the housing leaderboard observed December 14, 2026. The public score covers roughly 40% of the test sales. `r if(is.null(params$final_score) || is.null(params$final_rank)) "The remaining portion determines the final ranking; a verified private score and rank were unavailable for this report." else paste0("The official private RMSE was ",usd2(params$final_score),", with final rank ",params$final_rank,".")`
+Our final model recorded a public RMSE of `r usd2(params$public_score)`, placing the team `r params$public_rank` of `r params$team_count` on the housing leaderboard observed December 14, 2026. The public score covers roughly 40% of the test sales. `r if(is.null(params$final_score) || is.null(params$final_rank)) "The remaining portion determines the final ranking; a verified private score and rank were unavailable for this report." else paste0("The official private RMSE was ",usd2(params$final_score),", with final rank ",params$final_rank,".")`
 
 The much larger error when both unusual sales were held out makes the two-sale estimate the least reliable part of the procedure. More comparable transactions would help determine whether the apparent discount persists.
 
 # Reproducibility
 
-The R Markdown file fits entry 141 using the course training prices. It regenerates all 879 test predictions and checks each ID and predicted price against the archived submission to the cent. To rerun every validation fold, set `rebuild_validation` to `true` in the file header.
+The R Markdown file fits our final model using the course training prices. It regenerates all 879 test predictions and checks each ID and predicted price against the archived submission to the cent. To rerun every validation fold, set `rebuild_validation` to `true` in the file header.
 
 Sources include the STAT 4630 housing data, data dictionary, starter script and the course dashboard for entry 141.
 
 \clearpage
 
-# Appendix: R code
+# References
 
+University of Virginia, Department of Statistics. (2026). *STAT 4630 Final Project: Housing Prices Track Dataset* (`train.csv`, `test.csv`, `sample_submission.csv`, and `data_dictionary.csv`). STAT 4630: Statistical Machine Learning, Fall 2026 course materials.
+
+# Contributions
+
+-   **Carter Grohe (bmh8ch):**
+-   **Mason Purcell (rjv7pf):**
+-   **Isabelle Scotese (hdr7rd):** Ran the initial `starter.R` baseline model (five-predictor OLS on `log(sale_price)`) to verify the submission pipeline and record our initial benchmark entry; tested extending the 5×10-fold CV `GAM + GBM` ensemble with a tuned `randomForest` component (`ntree = 500`, `mtry` tuned over `{4, 8, 13}` via 5-fold CV) and Duan's smearing correction (`GAM + GBM + RF` average, expected CV RMSE \$22,537 / plain CV RMSE \$21,502); compared that run against the team's stronger final model during model selection; and finalized/edited the final report text.
+-   **Yuchen Zhang (atr2mf):**
+
+\clearpage
+
+# Appendix: R code
 
 ```{r appendix-code, ref.label=setdiff(knitr::all_labels(), "appendix-code"), echo=TRUE, eval=FALSE}
 ```
+
+\clearpage
+
+# Contributions
