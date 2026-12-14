@@ -339,21 +339,21 @@ Prices were right-skewed. The median was `r money(median(y))` and the mean was `
 
 ## Preparing each training fold
 
-One training sale lacked both garage capacity and garage area. We imputed numeric gaps using the fitting subset's medians. We scored kitchen quality from 1 to 5 and pooled categories occurring fewer than ten times within neighborhood, building type, house style and central air. Unseen levels entered the pooled category where available, otherwise the most common level. All rules were learned again inside each fit.
+One training sale lacked both garage capacity and garage area. We imputed numeric gaps using the fitting subset's medians. We converted kitchen quality to an 1-5 score and pooled categories occurring fewer than ten times within neighborhood, building type, house style and central air. Unseen levels entered the pooled category where available, otherwise the most common level. We filled in missing values, grouped rare categories, and calculated adjustment factors using only the training data in each split so information from test houses never leaked in. 
 
-We measured age and time since remodeling at sale. A working measure of usable space was $A = L + 0.45B$, where $L$ is living area and $B$ is basement area in square feet. This discounts basement space while retaining its information. We chose 0.45 during exploration. It describes our size index and has no causal interpretation.
+We measured age and time since remodeling at sale. A working measure of usable space was $A = L + 0.45B$, where $L$ is living area and $B$ is basement area in square feet. This discounts basement space as less useful per square foot than main living space but retaining its information. We chose 0.45 and fixed it during exploration. It describes our size index and has no causal interpretation.
 
 ## Gamma GAM
 
-The Gamma GAM estimates a positive mean price in dollars with a log link. A Gamma variance function allows larger dollar variation for more expensive homes. Cubic regression splines let the effects of quality, condition, age, time since remodeling, log lot size and garage area bend. We used five to seven basis functions per smooth and estimated smoothing penalties by fast restricted maximum likelihood.
+The Gamma GAM estimates a positive mean price in dollars with a log link. A Gamma variance function allows larger dollar variation for more expensive homes, letting expensive homes swing by larger dollar amounts than inexpensive ones. Cubic regression splines let the effects of quality, condition, age, time since remodeling, log lot size and garage area bend. We used five to seven basis functions per smooth and estimated smoothing penalties by fast restricted maximum likelihood.
 
 The model interacts log usable area with quality and log age. For example, the same increase in floor area can imply different price changes for homes of different quality. Penalized neighborhood terms allow the lot-size slope and new-home premium to vary while limiting unstable estimates in small neighborhoods.
 
 ## Size-adjusted GBM
 
-The tree model starts with a scale adjustment for usable area and garage space. For sale price $Y$ and garage area $G$, its response is $$z=\log Y-\log\left(\frac{A+0.40G+500}{2400}\right).$$ Adding 500 limits the adjustment for small homes. Dividing by 2,400 centers the index near one for a typical house. The trees then learn which combinations of features command a premium or discount at a given size. We used 1,500 depth-four trees, a learning rate of 0.035, a 70% subsample per tree and a minimum of ten observations per terminal node. A depth of four allows interactions while limiting the complexity of each tree. The small learning rate spreads the fit across many trees. We fixed these settings after exploration and did not retune them in the inner folds.
+The tree model starts with a scale adjustment for usable area and garage space. For sale price $Y$ and garage area $G$, its response is $$z=\log Y-\log\left(\frac{A+0.40G+500}{2400}\right).$$ Adding 500 limits the adjustment for small homes. Dividing by 2,400 centers the index near one for a typical house. The trees then learn which combinations of features command a premium or discount at a given size. We used 1,500 depth-four trees, a learning rate of 0.035, a 70% subsample per tree and a minimum of ten observations per terminal node. A depth of four allows interactions while limiting the complexity of each tree. The small learning rate spreads the fit across many trees. We fixed these settings after exploration and did not retune them in the inner folds. Because size-index scaling and hyperparameters were fixed prior to cross-validation, the resampling evaluates blend weighting given the specified GBM model.
 
-For prediction, we restored the size term, exponentiated and multiplied by the training mean of the exponentiated log residuals (smearing correction). The Gamma GAM already estimates the conditional mean in dollars. We combined both predictions on that scale. Because the scoring rule squares dollar errors, a conditional mean is the natural prediction target.
+For prediction, we restored the size term, exponentiated and multiplied by the training mean of the exponentiated log residuals (smearing correction) as to convert predictions back to dollars. The Gamma GAM already estimates the conditional mean in dollars. We combined both predictions on that scale. Because the scoring rule squares dollar errors, a conditional mean is the natural prediction target.
 
 \clearpage
 
@@ -382,7 +382,7 @@ Outer fits chose GAM weights between `r min(o$weight)*100`% and `r max(o$weight)
 
 # The two large new homes
 
-We flagged sales with more than 4,000 square feet of above-ground living area and a sale year at most one year after the construction year. One flagged sale predates its recorded construction year by one year; we treated this as a data limitation. The two main models were fitted on the other 2,049 sales. For a flagged home, both components use the mean price of flagged sales in the same neighborhood when available. Both examples were in Edwards; their mean, `r money(mean(y[cases]))`, determined the prediction for the one test home that met both conditions. When no comparable sale exists, each component is capped at the highest price in the fitting subset.
+We flagged sales with more than 4,000 square feet of above-ground living area and a sale year at most one year after the construction year. One flagged sale predates its recorded construction year by one year; we treated this as a data limitation. The two main models were fitted on the other 2,049 sales. The >4,000 sq ft and sale-within-one-year rule was defined pre-CV as a guard against extrapolation while means were computed only from the training subset within each fold. For a flagged home, both components use the mean price of flagged sales in the same neighborhood when available. Both examples were in Edwards; their mean, `r money(mean(y[cases]))`, determined the prediction for the one test home that met both conditions. If no matching large new home exists in the training group, we chose to cap the prediction at the highest sale price seen in that training group.
 
 In the ten-fold comparison, the two sales fell in separate folds, so each served as the reference for the other, leaving two absolute errors of `r money(abs(err[cases[1]]))`. Holding out both at once raised both predictions to `r money(stress$V2[1])`, with absolute errors of `r money(min(abs(stress$V2-stress$actual)))` and `r money(max(abs(stress$V2-stress$actual)))`.
 
@@ -418,7 +418,7 @@ The `r audit[5,1]` most expensive sales contributed `r pct(audit[5,4])` of squar
 
 Our final model recorded a public RMSE of `r usd2(params$public_score)`, placing the team `r params$public_rank` of `r params$team_count` on the housing leaderboard observed December 14, 2026. The public score covers roughly 40% of the test sales. `r if(is.null(params$final_score) || is.null(params$final_rank)) "The remaining portion determines the final ranking; a verified private score and rank were unavailable for this report." else paste0("The official private RMSE was ",usd2(params$final_score),", with final rank ",params$final_rank,".")`
 
-The much larger error when both unusual sales were held out makes the two-sale estimate the least reliable part of the procedure. More comparable transactions would help determine whether the apparent discount persists.
+The much larger error when both unusual sales were held out makes the two-sale estimate the least reliable part of the procedure. More comparable transactions would help determine whether the apparent discount persists or whether the model should be edited.
 
 # Reproducibility
 
@@ -435,7 +435,7 @@ University of Virginia, Department of Statistics. (2026). *STAT 4630 Final Proje
 # Contributions
 
 -   **Carter Grohe (bmh8ch):**
--   **Mason Purcell (rjv7pf):**
+-   **Mason Purcell (rjv7pf):** Tested extending inital Gamma GAM and GBM averages model with additional structural and interaction features, 3D GBM Tuning Grid and CV-optimized blend weights (instead of int ital 50-50 weight split). Compared this model against the team's final model which ended up being stronger during model selection and scriped and finalized model report. 
 -   **Isabelle Scotese (hdr7rd):** Ran the initial `starter.R` baseline model (five-predictor OLS on `log(sale_price)`) to verify the submission pipeline and record our initial benchmark entry; tested extending the 5×10-fold CV `GAM + GBM` ensemble with a tuned `randomForest` component (`ntree = 500`, `mtry` tuned over `{4, 8, 13}` via 5-fold CV) and Duan's smearing correction (`GAM + GBM + RF` average, expected CV RMSE \$22,537 / plain CV RMSE \$21,502); compared that run against the team's stronger final model during model selection; and finalized/edited the final report text.
 -   **Yuchen Zhang (atr2mf):**
 
