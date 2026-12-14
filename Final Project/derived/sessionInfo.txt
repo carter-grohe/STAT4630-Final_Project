@@ -1,0 +1,26 @@
+R version 4.5.2 (2025-10-31)
+Platform: aarch64-apple-darwin20
+Running under: macOS 27.2.1
+
+Matrix products: default
+BLAS:   /System/Library/Frameworks/Accelerate.framework/Versions/A/Frameworks/vecLib.framework/Versions/A/libBLAS.dylib 
+LAPACK: /Library/Frameworks/R.framework/Versions/4.5-arm64/Resources/lib/libRlapack.dylib;  LAPACK version 3.12.1
+
+locale:
+[1] en_US.UTF-8/en_US.UTF-8/en_US.UTF-8/C/en_US.UTF-8/en_US.UTF-8
+
+time zone: America/New_York
+tzcode source: internal
+
+attached base packages:
+[1] stats     graphics  grDevices utils     datasets  methods   base     
+
+other attached packages:
+[1] gbm_2.3.1    mgcv_1.9-5   nlme_3.1-168
+
+loaded via a namespace (and not attached):
+ [1] digest_0.6.39     fastmap_1.2.0     Matrix_1.7-4      xfun_0.55        
+ [5] lattice_0.22-7    splines_4.5.2     knitr_1.52        htmltools_0.5.9  
+ [9] rmarkdown_2.30    cli_3.6.5         grid_4.5.2        compiler_4.5.2   
+[13] rstudioapi_0.18.0 tools_4.5.2       evaluate_1.0.5    survival_3.8-3   
+[17] yaml_2.3.12       otel_0.2.0        rlang_1.1.7      

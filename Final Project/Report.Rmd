@@ -1,0 +1,436 @@
+---
+output: pdf_document
+geometry: margin=1in
+header-includes:
+  - \usepackage{booktabs}
+  - \renewcommand{\arraystretch}{1.14}
+  - \raggedbottom
+params:
+  rebuild_validation: false
+  public_score: 26393.70
+  public_rank: 7
+  team_count: 15
+  final_score: null
+  final_rank: null
+---
+
+```{r setup, include=FALSE}
+# Knit from the project directory containing data/ (or the three CSVs).
+# To rebuild every fold, set rebuild_validation to true above.
+# Run fits in this R session, without forking native numerical libraries.
+Sys.setenv(VECLIB_MAXIMUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+           OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+knitr::opts_chunk$set(echo=FALSE, warning=FALSE, message=FALSE,
+  fig.align="center", fig.width=6, fig.height=3)
+folder <- if (file.exists("data/train.csv")) "data" else "."
+out <- "derived"
+dir.create(out,showWarnings=FALSE)
+```
+
+```{r model-functions, include=FALSE}
+suppressPackageStartupMessages({library(mgcv); library(gbm)})
+RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+options(contrasts = c("contr.treatment", "contr.poly"))
+run_jobs <- function(jobs, f) {
+  lapply(jobs, function(j) {
+    cat(sprintf("Validation step %d of %d\n", j, length(jobs)), file=stderr())
+    f(j)
+  })
+}
+load_data <- function(folder) {
+  read_file <- function(x) read.csv(file.path(folder, x), stringsAsFactors=FALSE)
+  tr <- read_file("train.csv")
+  te <- read_file("test.csv")
+  sm <- read_file("sample_submission.csv")
+  stopifnot(nrow(tr)==2051, nrow(te)==879, identical(names(sm),c("id","prediction")),
+            !anyNA(tr$id), !anyNA(te$id), !anyDuplicated(tr$id), !anyDuplicated(te$id),
+            !anyDuplicated(sm$id), all(is.finite(tr$sale_price)), all(tr$sale_price>0),
+            !length(intersect(tr$id,te$id)), setequal(sm$id,te$id),
+            identical(setdiff(names(tr),"sale_price"),names(te)))
+  list(train=tr, test=te)
+}
+
+# A proxy for a repeated property, because no parcel ID is available.
+# It may also group distinct homes with identical specifications.
+make_folds <- function(d, k, seed, grouped=TRUE) {
+  fields <- c("neighborhood","lot_area","year_built","first_floor_area",
+              "second_floor_area","house_style","building_type")
+  key <- if (grouped) do.call(paste,c(d[fields],sep="|")) else seq_len(nrow(d))
+  set.seed(seed)
+  group <- match(key,unique(key))
+  sample(rep(seq_len(k), length.out=max(group)))[group]
+}
+
+# Estimate numeric medians and pool infrequent categories in the training fold.
+prepare <- function(a, b) {
+  nums <- setdiff(names(a)[vapply(a,is.numeric,logical(1))],"sale_price")
+  for (v in nums) {
+    m <- median(a[[v]],na.rm=TRUE)
+    a[[v]][is.na(a[[v]])] <- m
+    b[[v]][is.na(b[[v]])] <- m
+  }
+  for (v in c("neighborhood","building_type","house_style","central_air")) {
+    tab <- table(a[[v]])
+    keep <- names(tab)[tab >= 10]
+    pool <- function(x) ifelse(x %in% keep,x,"Other")
+    a[[v]] <- factor(pool(a[[v]]))
+    z <- pool(b[[v]])
+    z[!z %in% levels(a[[v]])] <- names(which.max(table(a[[v]])))
+    b[[v]] <- factor(z,levels=levels(a[[v]]))
+  }
+  enrich <- function(d) {
+    d$kitchen_q <- unname(c(Po=1,Fa=2,TA=3,Gd=4,Ex=5)[d$kitchen_quality])
+    d$kitchen_q[is.na(d$kitchen_q)] <- 3
+    within(d, {
+      log_living <- log1p(living_area)
+      log_lot <- log1p(lot_area)
+      total_sf <- living_area + basement_area
+      age <- sale_year - year_built
+      remod_age <- sale_year - year_remodeled
+      sale_yr_f <- factor(sale_year,levels=2006:2010)
+      # Working size index in sq ft. Give a basement less weight than living space.
+      effective <- living_area + 0.45 * basement_area
+      size <- log(effective)
+      exposure <- log((effective + 0.4 * garage_area + 500) / 2400)
+      basefrac <- pmin(basement_area / first_floor_area,1.05)
+      upstairs <- second_floor_area / living_area
+      hasbs <- as.numeric(basement_area>0)
+      hasga <- as.numeric(garage_area>0)
+      hasfp <- as.numeric(fireplaces>0)
+      logdeck <- log1p(deck_area)
+      logporch <- log1p(porch_area)
+      fresh <- as.numeric(age<=1)
+      remodel <- as.numeric(year_remodeled>year_built+1)
+      premium <- as.numeric(kitchen_q==5)
+      garage100 <- garage_area / 100
+      cond <- overall_condition
+      qual <- overall_quality
+      monthsn <- sin(2*pi*sale_month/12)
+      monthcs <- cos(2*pi*sale_month/12)
+      baths <- full_baths + 0.5*half_baths
+      rmsf <- 1000*rooms/living_area
+      log_age <- log1p(pmax(age,0))
+    })
+  }
+  list(a=enrich(a),b=enrich(b))
+}
+
+# A Gamma mean model in dollars. Partial pooling allows the new-home premium
+# and lot slope to vary by neighborhood. The link is log, the response is USD.
+gamma_formula <- sale_price ~ size + s(qual,bs="cr",k=6) + s(cond,bs="cr",k=5) +
+  s(age,bs="cr",k=7) + s(remod_age,bs="cr",k=5) + s(log_lot,bs="cr",k=6) +
+  s(garage100,bs="cr",k=6) + basefrac + hasbs + upstairs + hasfp + fireplaces +
+  garage_capacity + hasga + kitchen_q + premium + baths + bedrooms + rooms +
+  fresh + remodel + central_air + neighborhood + building_type + house_style +
+  logdeck + logporch + sale_yr_f + monthsn + monthcs + qual:size +
+  cond:log_age + qual:log_age + log_age:size +
+  s(neighborhood,by=log_lot,bs="re") + s(neighborhood,by=fresh,bs="re")
+tree_x <- c("log_living","basement_area","total_sf","overall_quality",
+            "overall_condition","kitchen_q","age","remod_age","log_lot",
+            "garage_area","garage_capacity","second_floor_area","full_baths",
+            "half_baths","bedrooms","rooms","fireplaces","deck_area","porch_area",
+            "neighborhood","building_type","house_style","central_air",
+            "sale_year","sale_month")
+boost <- function(a,b,seed) {
+  extra <- c("first_floor_area","exposure","effective","basefrac","upstairs",
+             "baths","rmsf","remodel")
+  vars <- c(tree_x,extra)
+  n <- 1500L
+  x <- a[vars]
+  # Estimate a residual on the log scale. Restore the offset and apply the
+  # training-only smearing factor to this component before blending in dollars.
+  x$target <- log(a$sale_price) - a$exposure
+  set.seed(seed)
+  fit <- gbm(target~.,data=x,distribution="gaussian",n.trees=n,
+             shrinkage=0.035,interaction.depth=4,
+             bag.fraction=0.7,n.minobsinnode=10,verbose=FALSE)
+  smear <- mean(exp(x$target - predict(fit,x,n.trees=n)))
+  lp <- predict(fit,b[vars],n.trees=n)
+  exp(lp + b$exposure) * smear
+}
+
+# Rare sales are retained for scoring and fitted separately. The split uses
+# only features. The cut at 4000 follows the original exploratory analysis.
+rare <- function(d) with(d, living_area>4000 & sale_year-year_built<=1)
+components <- function(d, nd, seed) {
+  flag <- rare(d)
+  ref <- d[flag,]
+  pp <- prepare(d[!flag,],nd)
+  fit <- bam(gamma_formula,data=pp$a,family=Gamma(link="log"),
+             method="fREML",discrete=TRUE,nthreads=1)
+  p <- cbind(Gamma=as.numeric(predict(fit,pp$b,type="response")),
+             GBM=boost(pp$a,pp$b,seed))
+  # A local constant for a rare stratum with observed peers. With no peer,
+  # bound the unsupported extrapolation by the largest fitting sale.
+  for (j in which(rare(nd))) {
+    comps <- ref$sale_price[ref$neighborhood==nd$neighborhood[j]]
+    p[j,] <- if (length(comps)) mean(comps) else pmin(p[j,],max(d$sale_price))
+  }
+  stopifnot(nrow(p)==nrow(nd),all(is.finite(p)),all(p>0))
+  p
+}
+blend <- function(p,w) w*p[,"Gamma"]+(1-w)*p[,"GBM"]
+rmse <- function(y,p) sqrt(mean((y-p)^2))
+# Only the mixture weight is tuned in this step. Fixed specifications were
+# developed on the supplied training set, so validation remains exploratory.
+tune_weight <- function(d,seed) {
+  fold <- make_folds(d,5,seed)
+  p <- matrix(NA_real_,nrow(d),2,dimnames=list(NULL,c("Gamma","GBM")))
+  for (k in 1:5) {
+    take <- fold==k
+    p[take,] <- components(d[!take,],d[take,setdiff(names(d),"sale_price")],seed+100+k)
+  }
+  grid <- (0:10)/10
+  scores <- vapply(grid,function(w) rmse(d$sale_price,blend(p,w)),numeric(1))
+  list(w=grid[which.min(scores)],curve=data.frame(gamma_weight=grid,inner_RMSE=scores))
+}
+```
+
+```{r validation, include=FALSE}
+dat <- load_data(folder)
+train <- dat$train
+test <- dat$test
+y <- train$sale_price
+# The public score and rank in the YAML header are dashboard observations.
+# All other numerical results are computed from the course files.
+cv_files <- file.path(out,c("grouped_oof.csv","stress.csv","predictions_oof.csv"))
+signature <- function() unname(tools::md5sum(c(file.path(folder,"train.csv"),
+                                              knitr::current_input(),cv_files)))
+sigfile <- file.path(out,"fingerprint.txt")
+use_saved <- !isTRUE(params$rebuild_validation) && all(file.exists(c(cv_files,sigfile))) &&
+             identical(readLines(sigfile),signature())
+if (!use_saved) {
+  compare <- function(rows,seed,nested=TRUE) {
+    d <- train[-rows,]
+    nd <- train[rows,setdiff(names(train),"sale_price")]
+    starter <- lm(log(sale_price)~log1p(living_area)+overall_quality+
+                  year_built+full_baths+log1p(lot_area),data=d)
+    w <- if (nested) tune_weight(d,seed)$w else 0.7
+    parts <- components(d,nd,seed+500)
+    data.frame(row=rows,actual=y[rows],rare=rare(nd),weight=w,
+               Starter=as.numeric(exp(predict(starter,nd))),
+               Gamma=parts[,1],GBM=parts[,2],Equal=blend(parts,0.5),
+               Fixed70=blend(parts,0.7),V2=blend(parts,w),row.names=NULL)
+  }
+  write_result <- function(tab,name)
+    write.csv(tab,file.path(out,name),row.names=FALSE,quote=FALSE)
+  # Grouped 10-fold outer comparison, with five inner folds for choosing the weight.
+  outer <- make_folds(train,10,63001)
+  res <- run_jobs(1:10,function(k){
+    z <- compare(which(outer==k),63001+1000*k)
+    z$fold <- k
+    z
+  })
+  tab <- do.call(rbind,res)
+  tab <- tab[order(tab$row),]
+  stopifnot(all(tab$row==seq_along(y)),all(tab$actual==y),all(complete.cases(tab)))
+  write_result(tab,"grouped_oof.csv")
+  # A diagnostic that removes both exceptional training cases simultaneously.
+  stress <- compare(which(rare(train)),56430,nested=FALSE)
+  write_result(stress,"stress.csv")
+  seeds <- 80101:80105
+  cols <- setdiff(names(train),"sale_price")
+  jobs <- expand.grid(k=1:5,seed=seeds)
+  run_fold <- function(j) {
+    seed <- jobs$seed[j]
+    k <- jobs$k[j]
+    fold <- make_folds(train,5,seed)
+    rows <- which(fold==k)
+    d <- train[-rows,]
+    nd <- train[rows,cols]
+    parts <- components(d,nd,seed*10+k)
+    data.frame(seed=seed,fold=k,row=rows,special=rare(nd),actual=y[rows],
+               Gamma=parts[,1],GBM=parts[,2],
+               mix50=blend(parts,.5),mix60=blend(parts,.6),V2=blend(parts,.7),
+               mix80=blend(parts,.8),mix90=blend(parts,.9),row.names=NULL)
+  }
+  oof <- do.call(rbind,run_jobs(seq_len(nrow(jobs)),run_fold))
+  stopifnot(all(table(oof$row,oof$seed)==1),all(is.finite(as.matrix(oof[,-4]))),
+            all(oof$actual==y[oof$row]))
+  write.csv(oof,file.path(out,'predictions_oof.csv'),row.names=FALSE,quote=FALSE)
+  writeLines(signature(),sigfile)
+}
+o <- read.csv(cv_files[1])
+stress <- read.csv(cv_files[2])
+rep_oof <- read.csv(cv_files[3])
+stopifnot(identical(o$actual,y), identical(o$row,seq_along(y)),
+          all(o$fold==make_folds(train,10,63001)), all(o$rare==rare(train)),
+          all(table(rep_oof$row,rep_oof$seed)==1L),
+          all(rep_oof$actual==y[rep_oof$row]), all(complete.cases(o)),
+          all(stress$row==which(rare(train))))
+```
+
+```{r reproduce-entry, include=FALSE}
+# Refit from scratch on every knit, even when saved fold predictions are used.
+sel <- tune_weight(train,74630)
+parts <- components(train,test,74631)
+sub <- data.frame(id=test$id,prediction=round(blend(parts,sel$w),2))
+template <- read.csv(file.path(folder,"sample_submission.csv"))
+stopifnot(identical(sub$id,template$id),!anyDuplicated(sub$id),
+          all(is.finite(sub$prediction)),
+          nrow(sub)==879,all(sub$prediction>0),abs(sel$w-.7)<1e-10)
+write.csv(sub,file.path(out,"submission_reproduced.csv"),quote=FALSE,row.names=FALSE)
+if(file.exists("submission.csv")){
+  original <- read.csv("submission.csv")
+  stopifnot(identical(sub$id,original$id),
+            max(abs(original$prediction-sub$prediction))<0.005)
+}
+write.csv(sel$curve,file.path(out,"weight_curve.csv"),row.names=FALSE)
+writeLines(capture.output(sessionInfo()),file.path(out,"sessionInfo.txt"))
+```
+```{r summaries, include=FALSE}
+fmt <- function(z) formatC(z,digits=0,format="f",big.mark=",")
+money <- function(z) paste0("$",fmt(z))
+pct <- function(z) sprintf("%.1f%%",100*z)
+usd2 <- function(z) paste0("$",formatC(z,format="f",digits=2,big.mark=","))
+cols <- c("Starter","Gamma","GBM","Equal","V2")
+score <- function(z) vapply(z[cols],function(p) rmse(z$actual,p),numeric(1))
+full <- score(o)
+ordinary <- score(o[!o$rare,])
+deltas <- sapply(split(o,o$fold),function(z) score(z)[["Gamma"]]-score(z)[["V2"]])
+err <- o$V2-y
+cases <- which(rare(train))
+groupkey <- do.call(paste,c(train[c("neighborhood","lot_area","year_built",
+    "first_floor_area","second_floor_area","house_style","building_type")],sep="|"))
+stopifnot(all(vapply(split(o$fold,groupkey),function(z)length(unique(z))==1,logical(1))))
+rr <- do.call(rbind,lapply(split(rep_oof,rep_oof$seed),function(z) {
+   h <- !z$special
+   data.frame(same=length(unique(z$fold[!h]))==1,
+     blend=rmse(z$actual,z$V2),
+     rest=rmse(z$actual[h],z$V2[h]))
+}))
+bands <- cut(y,breaks=c(0,125000,175000,225000,300000,Inf),right=FALSE)
+audit <- t(vapply(split(seq_along(y),bands),function(i)
+ c(n=length(i),bias=mean(err[i]),rms=sqrt(mean(err[i]^2)),
+   share=sum(err[i]^2)/sum(err^2)),numeric(4)))
+write.csv(audit,file.path(out,"price_audit.csv"))
+write.csv(rr,file.path(out,"repeat_scores.csv"))
+write.csv(cbind(full,ordinary),file.path(out,"validation_scores.csv"))
+```
+
+\begin{center}
+{\LARGE\bfseries STAT 4630 Final Project}\\[10pt]
+{\large Cavalier Housing Group}\\[6pt]
+Carter Grohe (bmh8ch) \quad Mason Purcell (rjv7pf)\\[2pt]
+Isabelle Scotese (hdr7rd) \quad Yuchen Zhang (atr2mf)\\[6pt]
+December 14, 2026
+\end{center}
+
+# Summary
+
+We estimated sale prices for 879 homes in Ames, Iowa. Entry 141 combined a Gamma generalized additive model (GAM) with size-adjusted gradient boosting (GBM). In grouped ten-fold validation, the blend reduced root mean squared error (RMSE) from `r money(full["Starter"])` for the course baseline to `r money(full["V2"])`. Tuning the blend itself saved only `r money(full["Equal"]-full["V2"])` over equal weights.
+
+# Data
+
+Each row represents one residential sale. The course supplied 2,051 labeled sales from 2006 through 2010, plus 25 predictors covering location, structure, condition, amenities and sale date. We excluded the anonymous ID. Because sale month and year are known, the task is to estimate a price at the time of sale. This design does not test forecasts for later markets.
+
+```{r area, fig.height=2.75, fig.cap="Training sales. Only two homes exceed 4,000 square feet (red); both sold for less than many homes half their size."}
+par(mar=c(4,4,1,1))
+plot(train$living_area, y/1000, pch=16, cex=0.4, col="grey50",
+     xlab="Above-ground living area (sq ft)", ylab="Sale price ($1000s)")
+points(train$living_area[cases], y[cases]/1000, pch=16, col="red")
+abline(v=4000, lty=2)
+```
+
+Prices were right-skewed. The median was `r money(median(y))` and the mean was `r money(mean(y))`. Median price rose from `r money(median(y[train$overall_quality==5]))` at quality grade 5 to `r money(median(y[train$overall_quality==8]))` at grade 8. Area and quality both carry information, but the two highlighted sales show why extrapolating price from size alone is risky. Squaring dollar errors gives these cases considerable influence.
+
+# Models
+
+## Preparing each training fold
+
+One training sale lacked both garage capacity and garage area. We imputed numeric gaps using the fitting subset's medians. We scored kitchen quality from 1 to 5 and pooled categories occurring fewer than ten times within neighborhood, building type, house style and central air. Unseen levels entered the pooled category where available, otherwise the most common level. All rules were learned again inside each fit.
+
+We measured age and time since remodeling at sale. A working measure of usable space was $A = L + 0.45B$, where $L$ is living area and $B$ is basement area in square feet. This discounts basement space while retaining its information. We chose 0.45 during exploration. It describes our size index and has no causal interpretation.
+
+## Gamma GAM
+
+The Gamma GAM estimates a positive mean price in dollars with a log link. A Gamma variance function allows larger dollar variation for more expensive homes. Cubic regression splines let the effects of quality, condition, age, time since remodeling, log lot size and garage area bend. We used five to seven basis functions per smooth and estimated smoothing penalties by fast restricted maximum likelihood.
+
+The model interacts log usable area with quality and log age. For example, the same increase in floor area can imply different price changes for homes of different quality. Penalized neighborhood terms allow the lot-size slope and new-home premium to vary while limiting unstable estimates in small neighborhoods.
+
+## Size-adjusted GBM
+
+The tree model starts with a scale adjustment for usable area and garage space. For sale price $Y$ and garage area $G$, its response is
+$$z=\log Y-\log\left(\frac{A+0.40G+500}{2400}\right).$$
+Adding 500 limits the adjustment for small homes. Dividing by 2,400 centers the index near one for a typical house. The trees then learn which combinations of features command a premium or discount at a given size. We used 1,500 depth-four trees, a learning rate of 0.035, a 70% subsample per tree and a minimum of ten observations per terminal node. A depth of four allows interactions while limiting the complexity of each tree. The small learning rate spreads the fit across many trees. We fixed these settings after exploration and did not retune them in the inner folds.
+
+For prediction, we restored the size term, exponentiated and multiplied by the training mean of the exponentiated log residuals (smearing correction). The Gamma GAM already estimates the conditional mean in dollars. We combined both predictions on that scale. Because the scoring rule squares dollar errors, a conditional mean is the natural prediction target.
+
+\clearpage
+
+# Validation and blend selection
+
+The course split keeps properties together, but the files lack a parcel identifier. We grouped sales with matching neighborhood, lot area, construction year, first- and second-floor areas, style and building type. This gave `r fmt(length(unique(groupkey)))` groups. The proxy can group different homes with the same specifications or miss a property after renovation.
+
+We assigned groups to ten outer folds and held out one fold at a time. Within each outer training set, five grouped inner folds compared Gamma weights from 0 to 1 in steps of 0.1. For a weight $w$, the prediction was $w\hat{Y}_{GAM}+(1-w)\hat{Y}_{GBM}$. We chose the weight with the lowest inner-fold pooled dollar RMSE, refit both components and predicted the untouched fold. Each sale received one outer prediction. Only weight selection was nested. Earlier choices of features and model settings make this a development comparison.
+
+The course starter regression predicts log price from log-transformed living area and lot area, quality, year built and full baths.
+
+```{r model-table}
+knitr::kable(data.frame(Method=c("Starter regression","Gamma GAM",
+   "Size-adjusted GBM","Equal blend","Inner-CV blend"),
+   "All 2,051"=fmt(full),"Other 2,049"=fmt(ordinary),
+   "Gain vs. starter"=fmt(full[1]-full),check.names=FALSE),
+   format="latex",position="!htbp",booktabs=TRUE,row.names=FALSE, align="lrrr",
+   caption="Pooled out-of-fold RMSE in dollars for grouped ten-fold validation.")
+```
+
+The column for the other 2,049 sales excludes the two large new homes from scoring only. The tuned blend cut RMSE by `r pct(1-full["V2"]/full["Starter"])` relative to the starter. It beat the Gamma GAM alone in `r sum(deltas>0)` of ten folds. Its advantage over the better individual component was `r money(full["Gamma"]-full["V2"])`. The component errors had a correlation of `r sprintf("%.2f",cor(o$Gamma-y,o$GBM-y))`, so much of their error was shared.
+
+Outer fits chose GAM weights between `r min(o$weight)*100`% and `r max(o$weight)*100`%. Repeating the five-fold search on all training sales selected `r round(100*sel$w)`% GAM and `r round(100*(1-sel$w))`% GBM. At 60%, 70% and 80% GAM, the tuning errors were `r paste(money(sel$curve$inner_RMSE[7:9]),collapse=", ")`, respectively. The 70% weight had the lowest RMSE on this grid, but the neighboring weights were within 27 dollars. For entry 141 we applied the rule below to the full training set and refitted the two models on the remaining sales.
+
+\clearpage
+
+# The two large new homes
+
+We flagged sales with more than 4,000 square feet of above-ground living area and a sale year at most one year after the construction year. One flagged sale predates its recorded construction year by one year; we treated this as a data limitation. The two main models were fitted on the other 2,049 sales. For a flagged home, both components use the mean price of flagged sales in the same neighborhood when available. Both examples were in Edwards; their mean, `r money(mean(y[cases]))`, determined the prediction for the one test home that met both conditions. When no comparable sale exists, each component is capped at the highest price in the fitting subset.
+
+In the ten-fold comparison, the two sales fell in separate folds, so each served as the reference for the other, leaving two absolute errors of `r money(abs(err[cases[1]]))`. Holding out both at once raised both predictions to `r money(stress$V2[1])`, with absolute errors of `r money(min(abs(stress$V2-stress$actual)))` and `r money(max(abs(stress$V2-stress$actual)))`.
+
+```{r robustness, fig.height=2.8, fig.cap="Grouped five-fold RMSE for five new partitions of the training data (circles show all sales and triangles exclude the two flagged homes from scoring). The two exceptional sales shared a fold only in run 3."}
+par(mar=c(4,4.8,1,1))
+plot(rr$blend/1000, 5:1, ylim=c(0.52,5.36), pch=16, xlim=c(19.9,25.2), yaxt="n",
+     xlab="RMSE ($1000s)", ylab="")
+points(rr$rest/1000, 5:1-0.23, pch=2)
+axis(2, 5:1, paste("Run",1:5), las=1)
+```
+
+With weights fixed at 70/30, the mean RMSE across five grouped five-fold runs was `r money(mean(rr$blend))`. In run 3, holding out both flagged homes in the same fold raised RMSE to `r money(rr$blend[3])`. When we scored only the remaining 2,049 sales, RMSE ranged from `r money(min(rr$rest))` to `r money(max(rr$rest))`. The variation across runs came mostly from how the two unusual homes were split.
+
+\clearpage
+
+# Error audit
+
+The selected procedure's ten-fold mean absolute error was `r money(mean(abs(err)))` and the median absolute error was `r money(median(abs(err)))`. The worst 5% of predictions accounted for `r pct(sum(head(sort(err^2,decreasing=TRUE),ceiling(.05*length(err))))/sum(err^2))` of total squared error.
+
+```{r audit-table}
+knitr::kable(data.frame("Sale price (USD)"=c("Below 125,000","125,000 to <175,000",
+ "175,000 to <225,000","225,000 to <300,000","300,000 or more"),
+ "Sales"=audit[,1],"Mean error"=fmt(audit[,2]),"RMSE"=fmt(audit[,3]),
+ "Share of SSE"=pct(audit[,4]),check.names=FALSE),
+ format="latex",position="!htbp",booktabs=TRUE,row.names=FALSE, align="lrrrr",
+ caption=paste("Out-of-fold errors by observed price band.",
+   "Mean error is predicted minus observed price."))
+```
+
+The `r audit[5,1]` most expensive sales contributed `r pct(audit[5,4])` of squared error, and their predictions were low by `r money(-audit[5,2])` on average. Grouping by realized price can itself create a pattern of overprediction at the low end and underprediction at the high end, so any correction should be evaluated using groups defined by information available before sale.
+
+# Dashboard performance
+
+Entry 141 recorded a public RMSE of `r usd2(params$public_score)`, placing the team `r params$public_rank` of `r params$team_count` on the housing leaderboard observed December 14, 2026. The public score covers roughly 40% of the test sales. `r if(is.null(params$final_score) || is.null(params$final_rank)) "The remaining portion determines the final ranking; a verified private score and rank were unavailable for this report." else paste0("The official private RMSE was ",usd2(params$final_score),", with final rank ",params$final_rank,".")`
+
+The much larger error when both unusual sales were held out makes the two-sale estimate the least reliable part of the procedure. More comparable transactions would help determine whether the apparent discount persists.
+
+# Reproducibility
+
+The R Markdown file fits entry 141 using the course training prices. It regenerates all 879 test predictions and checks each ID and predicted price against the archived submission to the cent. To rerun every validation fold, set `rebuild_validation` to `true` in the file header.
+
+Sources include the STAT 4630 housing data, data dictionary, starter script and the course dashboard for entry 141.
+
+\clearpage
+
+# Appendix: R code
+
+
+```{r appendix-code, ref.label=setdiff(knitr::all_labels(), "appendix-code"), echo=TRUE, eval=FALSE}
+```

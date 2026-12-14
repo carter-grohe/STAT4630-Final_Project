@@ -1,0 +1,28 @@
+field,description
+id,Opaque join key; exclude from model
+lot_area,Lot Area; square feet
+neighborhood,Neighborhood
+building_type,Bldg Type
+house_style,House Style
+overall_quality,Overall Qual
+overall_condition,Overall Cond
+year_built,Year Built
+year_remodeled,Year Remod/Add
+basement_area,Total Bsmt SF; square feet
+central_air,Central Air
+first_floor_area,1st Flr SF; square feet
+second_floor_area,2nd Flr SF; square feet
+living_area,Gr Liv Area; square feet
+full_baths,Full Bath
+half_baths,Half Bath
+bedrooms,Bedroom AbvGr
+kitchen_quality,Kitchen Qual
+rooms,TotRms AbvGrd
+fireplaces,Fireplaces
+garage_capacity,Garage Cars
+garage_area,Garage Area; square feet
+deck_area,Wood Deck SF; square feet
+porch_area,Open Porch SF; square feet
+sale_month,Mo Sold
+sale_year,Yr Sold
+sale_price,"Predict the sale price in US dollars of a house in Ames, Iowa. The response is sale_price. Predict on the original dollar scale, even if fitting a transformed response. Training file only."
